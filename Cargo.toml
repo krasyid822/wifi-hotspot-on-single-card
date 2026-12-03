@@ -1,0 +1,20 @@
+[package]
+name = "wifi-hotspot-tui"
+version = "0.1.0"
+edition = "2021"
+description = "TUI for concurrent Wi-Fi STA + AP (Hotspot) on a single Wi-Fi adapter on CachyOS/Arch Linux"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "signal", "sync", "time", "io-util"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

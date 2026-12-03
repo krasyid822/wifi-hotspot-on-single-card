@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Wi-Fi Hotspot TUI
+GenericName=Single-Card Wi-Fi Hotspot
+Comment=Concurrent Wi-Fi STA + AP Hotspot TUI for CachyOS
+Exec=sudo /home/rasyidk/vscode/wifi-hotspot-on-single-card/target/release/wifi-hotspot-tui
+Icon=/home/rasyidk/vscode/wifi-hotspot-on-single-card/assets/wifi-hotspot-tui.svg
+Terminal=true
+Categories=Network;System;ConsoleOnly;
+Keywords=wifi;hotspot;ap;network;tui;cachyos;

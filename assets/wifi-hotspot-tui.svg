@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded square background -->
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bgGrad)" stroke="#334155" stroke-width="4"/>
+
+  <!-- Outer Hotspot AP arcs (top & bottom/dual-band feel) -->
+  <path d="M 56 108 A 88 88 0 0 1 200 108" fill="none" stroke="url(#cyanGrad)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 80 132 A 58 58 0 0 1 176 132" fill="none" stroke="url(#emeraldGrad)" stroke-width="14" stroke-linecap="round"/>
+  <path d="M 104 156 A 30 30 0 0 1 152 156" fill="none" stroke="url(#cyanGrad)" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- Central glowing node -->
+  <circle cx="128" cy="182" r="14" fill="url(#emeraldGrad)"/>
+  <circle cx="128" cy="182" r="22" fill="none" stroke="#34d399" stroke-width="3" opacity="0.4"/>
+</svg>
