@@ -1,6 +1,7 @@
 use crate::backend::SystemBackend;
-use crate::model::{Band, ConcurrencyCapability, HotspotConfig, SecurityMode, StaInfo};
+use crate::model::{Band, ConcurrencyCapability, HotspotConfig, PortalSubmission, SecurityMode, StaInfo};
 use crate::parsers::derive_ap_mac;
+use crate::portal::{start_portal_server, PORTAL_PORT};
 use anyhow::{anyhow, Result};
 use std::fs;
 use std::path::PathBuf;
@@ -8,6 +9,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::task::JoinHandle;
 
 pub struct HotspotManager {
     pub runtime_dir: PathBuf,
@@ -16,6 +18,7 @@ pub struct HotspotManager {
     pub ufw_rules_added: bool,
     hostapd_child: Option<Child>,
     dnsmasq_child: Option<Child>,
+    portal_handle: Option<JoinHandle<()>>,
     pub is_active: bool,
 }
 
@@ -29,6 +32,7 @@ impl HotspotManager {
             ufw_rules_added: false,
             hostapd_child: None,
             dnsmasq_child: None,
+            portal_handle: None,
             is_active: false,
         }
     }
@@ -68,7 +72,7 @@ impl HotspotManager {
     pub fn build_dnsmasq_conf(cfg: &HotspotConfig, lease_file: &str) -> String {
         let gateway = cfg.subnet_cidr.split('/').next().unwrap_or("192.168.49.1");
         format!(
-            "interface={iface}\nbind-interfaces\nexcept-interface=lo\ndhcp-range={start},{end},255.255.255.0,12h\ndhcp-option=option:router,{gw}\ndhcp-option=option:dns-server,1.1.1.1,8.8.8.8\nserver=1.1.1.1\nserver=8.8.8.8\ndhcp-leasefile={lease}\n",
+            "user=root\ninterface={iface}\nbind-interfaces\nexcept-interface=lo\ndhcp-range={start},{end},255.255.255.0,12h\ndhcp-option=option:router,{gw}\ndhcp-option=option:dns-server,1.1.1.1,8.8.8.8\nserver=1.1.1.1\nserver=8.8.8.8\ndhcp-leasefile={lease}\n",
             iface = cfg.ap_interface,
             start = cfg.dhcp_range_start,
             end = cfg.dhcp_range_end,
@@ -80,13 +84,91 @@ impl HotspotManager {
     pub fn build_nft_script(ap_iface: &str, _sta_iface: &str) -> String {
         format!(
             "add table inet single_card_hotspot\n\
+             add set inet single_card_hotspot suspended_ips {{ type ipv4_addr; }}\n\
+             add chain inet single_card_hotspot prerouting {{ type nat hook prerouting priority dstnat; policy accept; }}\n\
+             add rule inet single_card_hotspot prerouting iifname \"{ap}\" ip saddr @suspended_ips tcp dport 80 redirect to :{port}\n\
              add chain inet single_card_hotspot postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
              add rule inet single_card_hotspot postrouting iifname \"{ap}\" oifname != \"{ap}\" masquerade\n\
              add chain inet single_card_hotspot forward {{ type filter hook forward priority filter; policy accept; }}\n\
+             add rule inet single_card_hotspot forward iifname \"{ap}\" ip saddr @suspended_ips udp dport 53 accept\n\
+             add rule inet single_card_hotspot forward iifname \"{ap}\" ip saddr @suspended_ips tcp dport 53 accept\n\
+             add rule inet single_card_hotspot forward iifname \"{ap}\" ip saddr @suspended_ips meta l4proto tcp reject with tcp reset\n\
+             add rule inet single_card_hotspot forward iifname \"{ap}\" ip saddr @suspended_ips reject\n\
              add rule inet single_card_hotspot forward iifname \"{ap}\" accept\n\
              add rule inet single_card_hotspot forward oifname \"{ap}\" ct state related,established accept\n",
             ap = ap_iface,
+            port = PORTAL_PORT,
         )
+    }
+
+    pub fn suspend_ip(&self, backend: &dyn SystemBackend, ip: &str) -> Result<()> {
+        let elem = format!("{{ {} }}", ip);
+        backend.run_cmd(
+            "nft",
+            &["add", "element", "inet", "single_card_hotspot", "suspended_ips", &elem],
+        )?;
+        Ok(())
+    }
+
+    pub fn unsuspend_ip(&self, backend: &dyn SystemBackend, ip: &str) -> Result<()> {
+        let elem = format!("{{ {} }}", ip);
+        backend.run_cmd(
+            "nft",
+            &["delete", "element", "inet", "single_card_hotspot", "suspended_ips", &elem],
+        )?;
+        Ok(())
+    }
+
+    fn class_id_for_ip(ip: &str) -> u32 {
+        ip.split('.')
+            .last()
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&id| id >= 2 && id <= 998)
+            .unwrap_or(10)
+    }
+
+    pub fn set_bandwidth_limit(&self, backend: &dyn SystemBackend, ip: &str, kbps: u32) -> Result<()> {
+        let ap = self
+            .active_ap_iface
+            .as_deref()
+            .ok_or_else(|| anyhow!("No active AP interface"))?;
+        let class_id = Self::class_id_for_ip(ip);
+        let prio = (100 + class_id).to_string();
+        let class_ref = format!("1:{}", class_id);
+        let kbit = format!("{}kbit", (kbps as u64).saturating_mul(8).max(8));
+        let dst_ip = format!("{}/32", ip);
+
+        backend.run_cmd(
+            "tc",
+            &["qdisc", "replace", "dev", ap, "root", "handle", "1:", "htb", "default", "999"],
+        )?;
+        backend.run_cmd(
+            "tc",
+            &["class", "replace", "dev", ap, "parent", "1:", "classid", "1:999", "htb", "rate", "1000mbit"],
+        )?;
+        backend.run_cmd(
+            "tc",
+            &["class", "replace", "dev", ap, "parent", "1:", "classid", &class_ref, "htb", "rate", &kbit, "ceil", &kbit],
+        )?;
+        let _ = backend.run_cmd("tc", &["filter", "del", "dev", ap, "parent", "1:", "prio", &prio]);
+        backend.run_cmd(
+            "tc",
+            &["filter", "add", "dev", ap, "protocol", "ip", "parent", "1:", "prio", &prio, "u32", "match", "ip", "dst", &dst_ip, "flowid", &class_ref],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_bandwidth_limit(&self, backend: &dyn SystemBackend, ip: &str) -> Result<()> {
+        let ap = match self.active_ap_iface.as_deref() {
+            Some(ap) => ap,
+            None => return Ok(()),
+        };
+        let class_id = Self::class_id_for_ip(ip);
+        let prio = (100 + class_id).to_string();
+        let class_ref = format!("1:{}", class_id);
+        let _ = backend.run_cmd("tc", &["filter", "del", "dev", ap, "parent", "1:", "prio", &prio]);
+        let _ = backend.run_cmd("tc", &["class", "del", "dev", ap, "classid", &class_ref]);
+        Ok(())
     }
 
     pub async fn start(
@@ -96,6 +178,7 @@ impl HotspotManager {
         cfg: &HotspotConfig,
         capability: ConcurrencyCapability,
         log_tx: &UnboundedSender<String>,
+        portal_tx: UnboundedSender<PortalSubmission>,
     ) -> Result<()> {
         if cfg.ssid.trim().is_empty() {
             return Err(anyhow!("SSID cannot be empty"));
@@ -123,7 +206,7 @@ impl HotspotManager {
             }
         }
 
-        if let Err(e) = self.start_inner(backend, sta, &effective_cfg, log_tx).await {
+        if let Err(e) = self.start_inner(backend, sta, &effective_cfg, log_tx, portal_tx).await {
             let _ = log_tx.send(format!("[ERROR] Startup failed: {}. Rolling back...", e));
             let _ = self.stop(backend, log_tx).await;
             return Err(e);
@@ -133,13 +216,49 @@ impl HotspotManager {
         Ok(())
     }
 
+    fn cleanup_stale_sessions(
+        &self,
+        backend: &dyn SystemBackend,
+        log_tx: &UnboundedSender<String>,
+    ) {
+        if backend.is_dry_run() {
+            return;
+        }
+        let killed_hostapd = backend
+            .run_cmd("pkill", &["-TERM", "-f", "wifi-hotspot-tui-.*hostapd\\.conf"])
+            .is_ok();
+        let killed_dnsmasq = backend
+            .run_cmd("pkill", &["-TERM", "-f", "wifi-hotspot-tui-.*dnsmasq\\.conf"])
+            .is_ok();
+        if killed_hostapd || killed_dnsmasq {
+            let _ = log_tx.send(
+                "[INFO] Cleaned up stale hostapd/dnsmasq process from previous session.".to_string(),
+            );
+        }
+        if let Ok(entries) = fs::read_dir("/tmp") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path != self.runtime_dir && path.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        if name.starts_with("wifi-hotspot-tui-") {
+                            let _ = fs::remove_dir_all(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     async fn start_inner(
         &mut self,
         backend: &dyn SystemBackend,
         sta: &StaInfo,
         cfg: &HotspotConfig,
         log_tx: &UnboundedSender<String>,
+        portal_tx: UnboundedSender<PortalSubmission>,
     ) -> Result<()> {
+        self.cleanup_stale_sessions(backend, log_tx);
+
         let ap = &cfg.ap_interface;
         self.active_ap_iface = Some(ap.clone());
         self.active_sta_iface = Some(sta.interface.clone());
@@ -180,6 +299,7 @@ impl HotspotManager {
             let _ = backend.run_cmd("ufw", &["route", "allow", "in", "on", ap]);
             let _ = backend.run_cmd("ufw", &["allow", "in", "on", ap, "to", "any", "port", "67", "proto", "udp"]);
             let _ = backend.run_cmd("ufw", &["allow", "in", "on", ap, "to", "any", "port", "53"]);
+            let _ = backend.run_cmd("ufw", &["allow", "in", "on", ap, "to", "any", "port", "8080", "proto", "tcp"]);
             self.ufw_rules_added = true;
         }
 
@@ -227,6 +347,15 @@ impl HotspotManager {
         pipe_child_logs(&mut dnsmasq_child, "dnsmasq", log_tx.clone());
         self.dnsmasq_child = Some(dnsmasq_child);
 
+        let gateway = cfg.subnet_cidr.split('/').next().unwrap_or("192.168.49.1");
+        let bind_addr = format!("{}:{}", gateway, PORTAL_PORT);
+        self.portal_handle = Some(start_portal_server(
+            bind_addr,
+            gateway.to_string(),
+            portal_tx,
+            log_tx.clone(),
+        ));
+
         let _ = log_tx.send(format!("[OK] Hotspot '{}' is live on {}!", cfg.ssid, ap));
         Ok(())
     }
@@ -236,6 +365,9 @@ impl HotspotManager {
         backend: &dyn SystemBackend,
         log_tx: &UnboundedSender<String>,
     ) -> Result<()> {
+        if let Some(handle) = self.portal_handle.take() {
+            handle.abort();
+        }
         if let Some(mut child) = self.hostapd_child.take() {
             let _ = log_tx.send("[INFO] Stopping hostapd...".to_string());
             let _ = child.kill().await;
@@ -256,6 +388,7 @@ impl HotspotManager {
                 let _ = backend.run_cmd("ufw", &["route", "delete", "allow", "in", "on", ap]);
                 let _ = backend.run_cmd("ufw", &["delete", "allow", "in", "on", ap, "to", "any", "port", "67", "proto", "udp"]);
                 let _ = backend.run_cmd("ufw", &["delete", "allow", "in", "on", ap, "to", "any", "port", "53"]);
+                let _ = backend.run_cmd("ufw", &["delete", "allow", "in", "on", ap, "to", "any", "port", "8080", "proto", "tcp"]);
             }
             self.ufw_rules_added = false;
         }
@@ -278,6 +411,9 @@ impl HotspotManager {
 
 impl Drop for HotspotManager {
     fn drop(&mut self) {
+        if let Some(handle) = self.portal_handle.take() {
+            handle.abort();
+        }
         if let Some(mut child) = self.hostapd_child.take() {
             let _ = child.start_kill();
         }
@@ -340,7 +476,18 @@ mod tests {
         let cfg = HotspotConfig::default();
         let conf = HotspotManager::build_dnsmasq_conf(&cfg, "/tmp/test.leases");
         assert!(conf.contains("interface=ap0"));
+        assert!(conf.contains("user=root"));
         assert!(conf.contains("bind-interfaces"));
         assert!(conf.contains("except-interface=lo"));
+    }
+
+    #[test]
+    fn test_build_nft_script_includes_suspended_redirect() {
+        let nft = HotspotManager::build_nft_script("ap0", "wlan0");
+        assert!(nft.contains("suspended_ips"));
+        assert!(nft.contains("tcp dport 80 redirect to :8080"));
+        let reject_pos = nft.find("ip saddr @suspended_ips reject").unwrap();
+        let accept_pos = nft.find("iifname \"ap0\" accept").unwrap();
+        assert!(reject_pos < accept_pos);
     }
 }

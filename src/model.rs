@@ -99,6 +99,8 @@ pub struct HotspotConfig {
     pub subnet_cidr: String,
     pub dhcp_range_start: String,
     pub dhcp_range_end: String,
+    #[serde(default)]
+    pub suspended_macs: Vec<String>,
 }
 
 impl Default for HotspotConfig {
@@ -113,6 +115,7 @@ impl Default for HotspotConfig {
             subnet_cidr: "192.168.49.1/24".to_string(),
             dhcp_range_start: "192.168.49.10".to_string(),
             dhcp_range_end: "192.168.49.100".to_string(),
+            suspended_macs: Vec::new(),
         }
     }
 }
@@ -155,7 +158,7 @@ impl HotspotConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConnectedClient {
     pub mac: String,
     pub ip: Option<String>,
@@ -163,6 +166,15 @@ pub struct ConnectedClient {
     pub signal_dbm: Option<i32>,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
+    pub ping_ms: Option<f64>,
+    pub upload_bps: Option<f64>,
+    pub download_bps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplashMode {
+    Startup,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,4 +196,27 @@ impl fmt::Display for HotspotStatus {
             HotspotStatus::Error(e) => write!(f, "Error: {}", e),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Config,
+    Clients,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalSubmission {
+    pub client_ip: String,
+    pub answer_why: String,
+    pub answer_pw_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspendResponse {
+    pub id: u64,
+    pub mac: String,
+    pub ip: String,
+    pub hostname: Option<String>,
+    pub answer_why: String,
+    pub answer_pw_source: String,
 }
