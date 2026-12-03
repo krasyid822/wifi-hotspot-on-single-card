@@ -14,3 +14,7 @@ atau
 ```fish
 cargo build --release --offline
 ```
+
+## Git
+
+git push --force-with-lease origin <nama-branch>
